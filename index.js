@@ -550,10 +550,33 @@ async function publishDailyAttendance(guild, day) {
   await channel.send({embeds:[embed],allowedMentions:{parse:[]}});
  }
 }
+async function publishAttendanceOpening(guild, day) {
+ const roleId=db.prepare('SELECT value FROM chilly_config WHERE guild=? AND key=?').get(guild.id,'attendance_staff_role')?.value;
+ const channelId=db.prepare('SELECT value FROM chilly_config WHERE guild=? AND key=?').get(guild.id,'attendance_panel_channel')?.value;
+ if(!roleId||!channelId) return false;
+ const channel=await guild.channels.fetch(channelId).catch(()=>null);
+ if(!channel?.isTextBased() || !channel.send) return false;
+ const content=`**Hey <@&${roleId}>**\n\nPlease mark your attendance daily by coming to this channel between 7:00 AM and 10:00 PM (IST).\n\nDon't forget to click the Mark Present button before 10:00 PM. ✅\n\n📌 Attendance closes at 10:00 PM.\n\nThank you!`;
+ await channel.send({content,allowedMentions:{roles:[roleId]}});
+ return true;
+}
 async function checkAttendanceDayRollover() {
- const now=Date.now(), today=istDay(now), parts=istParts(now), hour=Number(parts.hour);
- if(hour<22) return;
+ const now=Date.now(), today=istDay(now), parts=istParts(now);
+ const minutes=Number(parts.hour)*60+Number(parts.minute);
  for(const guild of client.guilds.cache.values()) {
+  // Announce the opening once per IST day, in the configured attendance panel channel.
+  // If the bot restarts after 7 AM, it catches up while attendance is still open.
+  if(minutes>=7*60 && minutes<22*60) {
+   const openingKey='attendance_last_open_announcement';
+   const lastOpening=db.prepare('SELECT value FROM chilly_config WHERE guild=? AND key=?').get(guild.id,openingKey)?.value;
+   if(lastOpening!==today) {
+    try {
+     const sent=await publishAttendanceOpening(guild,today);
+     if(sent) db.prepare('INSERT INTO chilly_config(guild,key,value) VALUES(?,?,?) ON CONFLICT(guild,key) DO UPDATE SET value=excluded.value').run(guild.id,openingKey,today);
+    } catch(error) { console.error('Daily attendance opening announcement failed:',guild.id,error.message); }
+   }
+  }
+  if(minutes<22*60) continue;
   const channelId=db.prepare('SELECT value FROM chilly_config WHERE guild=? AND key=?').get(guild.id,'attendance_logs_channel')?.value;
   if(!channelId) continue;
   const key='attendance_last_report_all';
@@ -992,7 +1015,7 @@ Message: ${message}`:''}`,ephemeral:true});
    const sub=i.options.getSubcommand();
    if(sub==='setup') {
     const role=i.options.getRole('staff_role',true), panel=i.options.getChannel('panel_channel',true), logs=i.options.getChannel('logs_channel',true);
-    for(const [key,value] of [['attendance_staff_role',role.id],['attendance_panel_channel',panel.id],['attendance_logs_channel',logs.id],['attendance_last_report_all','']])
+    for(const [key,value] of [['attendance_staff_role',role.id],['attendance_panel_channel',panel.id],['attendance_logs_channel',logs.id],['attendance_last_report_all',''],['attendance_last_open_announcement','']])
      db.prepare('INSERT INTO chilly_config(guild,key,value) VALUES(?,?,?) ON CONFLICT(guild,key) DO UPDATE SET value=excluded.value').run(g.id,key,value);
     const embed=new EmbedBuilder().setColor(0x77DDE7).setTitle('📋 NEXORA RP — Staff Attendance')
      .setDescription(`All staff members with the configured role can mark their attendance here.\n\n🟢 Press **Mark Present** once during each daily attendance cycle.\n🔴 Staff who do not check in will be listed as absent in the daily log.\n\nAttendance opens daily at **7:00 AM IST** and closes at **10:00 PM IST**. The same day's present/absent report is posted in the configured logs channel at **10:00 PM IST**.`)
