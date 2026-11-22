@@ -292,6 +292,10 @@ const commands = [
   .addRoleOption(o=>o.setName('role').setDescription('Role to assign').setRequired(true))
   .addStringOption(o=>o.setName('type').setDescription('Choose which members receive the role').setRequired(true)
    .addChoices({name:'Bot only',value:'bot'},{name:'Human only',value:'human'})),
+ new SlashCommandBuilder().setName('roleicon').setDescription('Set or change a role icon using an emoji')
+  .setDefaultMemberPermissions(PermissionFlagsBits.ManageRoles)
+  .addRoleOption(o=>o.setName('role').setDescription('Role whose icon should change').setRequired(true))
+  .addStringOption(o=>o.setName('emoji').setDescription('Unicode emoji or custom server emoji').setMaxLength(100).setRequired(true)),
  new SlashCommandBuilder().setName('role-colour').setDescription('Change a role colour using a colour name or hex code')
   .setDefaultMemberPermissions(PermissionFlagsBits.ManageRoles)
   .addRoleOption(o=>o.setName('role').setDescription('Role whose colour should change').setRequired(true))
@@ -896,7 +900,7 @@ client.on('interactionCreate', async i=>{
     misc:{title:'Misc',body:'`/ping` · `/help` · `/say` · `/8ball` · `/coinflip` · `/dice` · `/rps` · `/joke` · `/ship` · `/poll` · `/remind`'},
     moderation:{title:`${CUSTOM_EMOJI.shield} Moderation`,body:`${CUSTOM_EMOJI.warning} \`/warn\` · ${CUSTOM_EMOJI.member_alert} \`/warnings\` · ${CUSTOM_EMOJI.brush} \`/clear\` · ${CUSTOM_EMOJI.lock_red} \`/timeout\` · ${CUSTOM_EMOJI.lock} \`/untimeout\` · ${CUSTOM_EMOJI.member} \`/kick\` · ${CUSTOM_EMOJI.shield_red} \`/ban\` · ${CUSTOM_EMOJI.shield_green} \`/unban\`. Each command requires its relevant Discord permission.`},
     tickets:{title:'Tickets',body:'`/ticket-setup` — Customize panel channel, title, description and support role. Use the Create Ticket button to open private tickets.'},
-    utility:{title:'Utility',body:'`/avatar` · `/userinfo` · `/serverinfo` · `/calculator`'},
+    utility:{title:'Utility',body:'`/avatar` · `/userinfo` · `/serverinfo` · `/calculator` · `/roleicon`'},
     welcomer:{title:'Welcomer',body:'`/welcome-setup` — Set the welcome channel and message. Placeholders: `{user}` and `{server}`.'}
    };
    const page=pages[i.values[0]]||pages.misc;
@@ -1466,6 +1470,46 @@ Logs: <#${log.id}>`,ephemeral:true});
     catch { failed++; }
    }
    return i.editReply(`<:3682:1568843729287258123> Finished. Added ${role} to **${added}** ${type==='bot'?'bot':'human'} member(s).${failed?` Failed: **${failed}**.`:''}`);
+  }
+  if(c==='roleicon') {
+   if(!g) return i.reply({content:'This command can only be used inside a server.',ephemeral:true});
+   if(!i.memberPermissions?.has(PermissionFlagsBits.ManageRoles) && !isGuildOwner && !isTrustedOwner && !i.memberPermissions?.has(PermissionFlagsBits.Administrator)) {
+    return i.reply({content:'⛔ Manage Roles permission required.',ephemeral:true});
+   }
+   const role=i.options.getRole('role',true);
+   const emojiInput=i.options.getString('emoji',true).trim();
+   if(role.id===g.id || role.managed) return i.reply({content:'⛔ I cannot change the icon of @everyone or an integration-managed role.',ephemeral:true});
+   const botMember=g.members.me;
+   if(!botMember?.permissions.has(PermissionFlagsBits.ManageRoles) || role.position>=botMember.roles.highest.position) {
+    return i.reply({content:'⛔ I need Manage Roles permission and my highest role must be above the selected role.',ephemeral:true});
+   }
+   // Discord role icons require the server to have the ROLE_ICONS feature.
+   if(!g.features.includes('ROLE_ICONS')) {
+    return i.reply({content:'This server does not currently have Discord Role Icons enabled. The server must meet Discord’s role-icon requirements before this command can work.',ephemeral:true});
+   }
+   try {
+    const custom=emojiInput.match(/^<a?:([A-Za-z0-9_]{2,32}):(\\d{17,20})>$/);
+    if(custom) {
+     const emojiId=custom[2];
+     const emoji=await g.emojis.fetch(emojiId).catch(()=>null);
+     if(!emoji) return i.reply({content:'Please use a custom emoji that belongs to this server.',ephemeral:true});
+     const ext=emoji.animated?'gif':'png';
+     const response=await fetch(`https://cdn.discordapp.com/emojis/${emojiId}.${ext}?quality=lossless`);
+     if(!response.ok) return i.reply({content:'I could not download that custom emoji. Try another emoji.',ephemeral:true});
+     const image=Buffer.from(await response.arrayBuffer());
+     await role.edit({icon:image,unicodeEmoji:null,reason:`Role icon changed by ${u.tag}`});
+    } else {
+     // Treat the supplied value as a Unicode emoji; Discord validates the value.
+     if(!emojiInput || emojiInput.length>100 || /<a?:|:\\d{17,20}>/.test(emojiInput)) {
+      return i.reply({content:'Enter one Unicode emoji or select a custom emoji from this server.',ephemeral:true});
+     }
+     await role.edit({unicodeEmoji:emojiInput,icon:null,reason:`Role icon changed by ${u.tag}`});
+    }
+    return i.reply({content:`✅ Updated the icon for ${role} to ${emojiInput}.`,ephemeral:true});
+   } catch(error) {
+    console.error('/roleicon failed:',error);
+    return i.reply({content:'❌ I could not update that role icon. Check the server’s Role Icons eligibility, my Manage Roles permission, and role hierarchy.',ephemeral:true});
+   }
   }
   if(c==='role-colour') {
    if(!g) return i.reply({content:'This command can only be used inside a server.',ephemeral:true});
