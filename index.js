@@ -17,7 +17,7 @@ if (!TOKEN || !CLIENT_ID) {
   console.error('Missing DISCORD_TOKEN or CLIENT_ID.');
   process.exit(1);
 }
-const client = new Client({ intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMembers, GatewayIntentBits.GuildMessages, GatewayIntentBits.GuildMessageReactions, GatewayIntentBits.MessageContent], partials: [Partials.Message, Partials.Channel, Partials.Reaction] });
+const client = new Client({ intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMembers, GatewayIntentBits.GuildMessages, GatewayIntentBits.GuildMessageReactions, GatewayIntentBits.MessageContent], partials: [Partials.Message, Partials.Channel, Partials.Reaction], allowedMentions: { parse: ['users', 'roles'], repliedUser: false } });
 const db = new Database('nexora-rp.sqlite');
 db.exec(`CREATE TABLE IF NOT EXISTS chilly_config (guild TEXT NOT NULL, key TEXT NOT NULL, value TEXT, PRIMARY KEY(guild,key))`);
 db.exec(`CREATE TABLE IF NOT EXISTS ticket_buttons (guild TEXT NOT NULL, ticket_key TEXT NOT NULL, label TEXT NOT NULL, emoji TEXT, staff_role TEXT NOT NULL, log_channel TEXT NOT NULL, PRIMARY KEY(guild,ticket_key))`);
@@ -529,6 +529,33 @@ const linkPattern = /https?:\/\/|discord\.gg\//i;
 const istParts = (time=Date.now()) => { const parts=new Intl.DateTimeFormat('en-GB',{timeZone:'Asia/Kolkata',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hourCycle:'h23'}).formatToParts(new Date(time)); return Object.fromEntries(parts.map(p=>[p.type,p.value])); };
 const istDay = (time=Date.now()) => { const p=istParts(time); return `${p.year}-${p.month}-${p.day}`; };
 const attendanceIsOpen = (time=Date.now()) => { const p=istParts(time); const mins=Number(p.hour)*60+Number(p.minute); return mins>=7*60 && mins<22*60; };
+async function publishAttendanceOpening(guild, day) {
+ const roleId=db.prepare('SELECT value FROM chilly_config WHERE guild=? AND key=?').get(guild.id,'attendance_staff_role')?.value;
+ const channelId=db.prepare('SELECT value FROM chilly_config WHERE guild=? AND key=?').get(guild.id,'attendance_panel_channel')?.value;
+ if(!roleId||!channelId) return;
+ const sentDay=db.prepare('SELECT value FROM chilly_config WHERE guild=? AND key=?').get(guild.id,'attendance_open_announcement_day')?.value;
+ if(sentDay===day) return;
+ const channel=await guild.channels.fetch(channelId).catch(()=>null);
+ if(!channel?.isTextBased() || typeof channel.send!=='function') throw new Error('Attendance panel channel is unavailable or not text-based.');
+ // Remove only the previous daily attendance ping authored by this bot.
+ const oldMessageId=db.prepare('SELECT value FROM chilly_config WHERE guild=? AND key=?').get(guild.id,'attendance_open_announcement_message')?.value;
+ if(oldMessageId) {
+  const oldMessage=await channel.messages.fetch(oldMessageId).catch(()=>null);
+  if(oldMessage && oldMessage.author?.id===client.user.id) await oldMessage.delete();
+ }
+ const content=`**Hey <@&${roleId}>**
+
+Please mark your attendance daily by coming to this channel between 7:00 AM and 10:00 PM (IST).
+
+Don't forget to click the Mark Present button before 10:00 PM. ✅
+
+📌 Attendance closes at 10:00 PM.
+
+Thank you!`;
+ const message=await channel.send({content,allowedMentions:{parse:[],roles:[roleId],users:[],repliedUser:false}});
+ db.prepare('INSERT INTO chilly_config(guild,key,value) VALUES(?,?,?) ON CONFLICT(guild,key) DO UPDATE SET value=excluded.value').run(guild.id,'attendance_open_announcement_message',message.id);
+ db.prepare('INSERT INTO chilly_config(guild,key,value) VALUES(?,?,?) ON CONFLICT(guild,key) DO UPDATE SET value=excluded.value').run(guild.id,'attendance_open_announcement_day',day);
+}
 async function publishDailyAttendance(guild, day) {
  const roleId=db.prepare('SELECT value FROM chilly_config WHERE guild=? AND key=?').get(guild.id,'attendance_staff_role')?.value;
  const channelId=db.prepare('SELECT value FROM chilly_config WHERE guild=? AND key=?').get(guild.id,'attendance_logs_channel')?.value;
@@ -550,31 +577,13 @@ async function publishDailyAttendance(guild, day) {
   await channel.send({embeds:[embed],allowedMentions:{parse:[]}});
  }
 }
-async function publishAttendanceOpening(guild, day) {
- const roleId=db.prepare('SELECT value FROM chilly_config WHERE guild=? AND key=?').get(guild.id,'attendance_staff_role')?.value;
- const channelId=db.prepare('SELECT value FROM chilly_config WHERE guild=? AND key=?').get(guild.id,'attendance_panel_channel')?.value;
- if(!roleId||!channelId) return false;
- const channel=await guild.channels.fetch(channelId).catch(()=>null);
- if(!channel?.isTextBased() || !channel.send) return false;
- const content=`**Hey <@&${roleId}>**\n\nPlease mark your attendance daily by coming to this channel between 7:00 AM and 10:00 PM (IST).\n\nDon't forget to click the Mark Present button before 10:00 PM. ✅\n\n📌 Attendance closes at 10:00 PM.\n\nThank you!`;
- await channel.send({content,allowedMentions:{roles:[roleId]}});
- return true;
-}
 async function checkAttendanceDayRollover() {
  const now=Date.now(), today=istDay(now), parts=istParts(now);
  const minutes=Number(parts.hour)*60+Number(parts.minute);
  for(const guild of client.guilds.cache.values()) {
-  // Announce the opening once per IST day, in the configured attendance panel channel.
-  // If the bot restarts after 7 AM, it catches up while attendance is still open.
   if(minutes>=7*60 && minutes<22*60) {
-   const openingKey='attendance_last_open_announcement';
-   const lastOpening=db.prepare('SELECT value FROM chilly_config WHERE guild=? AND key=?').get(guild.id,openingKey)?.value;
-   if(lastOpening!==today) {
-    try {
-     const sent=await publishAttendanceOpening(guild,today);
-     if(sent) db.prepare('INSERT INTO chilly_config(guild,key,value) VALUES(?,?,?) ON CONFLICT(guild,key) DO UPDATE SET value=excluded.value').run(guild.id,openingKey,today);
-    } catch(error) { console.error('Daily attendance opening announcement failed:',guild.id,error.message); }
-   }
+   try { await publishAttendanceOpening(guild,today); }
+   catch(error) { console.error('Daily attendance opening ping failed:',guild.id,error.message); }
   }
   if(minutes<22*60) continue;
   const channelId=db.prepare('SELECT value FROM chilly_config WHERE guild=? AND key=?').get(guild.id,'attendance_logs_channel')?.value;
@@ -1015,7 +1024,7 @@ Message: ${message}`:''}`,ephemeral:true});
    const sub=i.options.getSubcommand();
    if(sub==='setup') {
     const role=i.options.getRole('staff_role',true), panel=i.options.getChannel('panel_channel',true), logs=i.options.getChannel('logs_channel',true);
-    for(const [key,value] of [['attendance_staff_role',role.id],['attendance_panel_channel',panel.id],['attendance_logs_channel',logs.id],['attendance_last_report_all',''],['attendance_last_open_announcement','']])
+    for(const [key,value] of [['attendance_staff_role',role.id],['attendance_panel_channel',panel.id],['attendance_logs_channel',logs.id],['attendance_last_report_all',''],['attendance_open_announcement_day',''],['attendance_open_announcement_message','']])
      db.prepare('INSERT INTO chilly_config(guild,key,value) VALUES(?,?,?) ON CONFLICT(guild,key) DO UPDATE SET value=excluded.value').run(g.id,key,value);
     const embed=new EmbedBuilder().setColor(0x77DDE7).setTitle('📋 NEXORA RP — Staff Attendance')
      .setDescription(`All staff members with the configured role can mark their attendance here.\n\n🟢 Press **Mark Present** once during each daily attendance cycle.\n🔴 Staff who do not check in will be listed as absent in the daily log.\n\nAttendance opens daily at **7:00 AM IST** and closes at **10:00 PM IST**. The same day's present/absent report is posted in the configured logs channel at **10:00 PM IST**.`)
@@ -1082,7 +1091,7 @@ Message: ${message}`:''}`,ephemeral:true});
    if(!channel || !channel.isTextBased() || !channel.send) return i.reply({content:'Please use this command in a text channel or select a text channel.',ephemeral:true});
    const botMember = g.members.me;
    if(!botMember || !channel.permissionsFor(botMember)?.has(PermissionFlagsBits.SendMessages)) return i.reply({content:'I cannot send messages in that channel. Check my permissions.',ephemeral:true});
-   await channel.send({content:message, allowedMentions:{parse:[]}});
+   await channel.send({content:message, allowedMentions:{parse:['users','roles'],repliedUser:false}});
    return i.reply({content:'<:3682:1568843729287258123> Message sent in '+channel+'.',ephemeral:true});
   }
   if(c==='whitelist') {
