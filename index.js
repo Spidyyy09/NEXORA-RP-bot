@@ -17,7 +17,7 @@ if (!TOKEN || !CLIENT_ID) {
   console.error('Missing DISCORD_TOKEN or CLIENT_ID.');
   process.exit(1);
 }
-const client = new Client({ intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMembers, GatewayIntentBits.GuildMessages, GatewayIntentBits.GuildMessageReactions, GatewayIntentBits.MessageContent], partials: [Partials.Message, Partials.Channel, Partials.Reaction], allowedMentions: { parse: ['users', 'roles'], repliedUser: false } });
+const client = new Client({ intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMembers, GatewayIntentBits.GuildInvites, GatewayIntentBits.GuildMessages, GatewayIntentBits.GuildMessageReactions, GatewayIntentBits.MessageContent], partials: [Partials.Message, Partials.Channel, Partials.Reaction], allowedMentions: { parse: ['users', 'roles'], repliedUser: false } });
 const db = new Database('nexora-rp.sqlite');
 db.exec(`CREATE TABLE IF NOT EXISTS chilly_config (guild TEXT NOT NULL, key TEXT NOT NULL, value TEXT, PRIMARY KEY(guild,key))`);
 db.exec(`CREATE TABLE IF NOT EXISTS ticket_buttons (guild TEXT NOT NULL, ticket_key TEXT NOT NULL, label TEXT NOT NULL, emoji TEXT, staff_role TEXT NOT NULL, log_channel TEXT NOT NULL, PRIMARY KEY(guild,ticket_key))`);
@@ -59,6 +59,8 @@ CREATE TABLE IF NOT EXISTS guild_settings (
  guild TEXT PRIMARY KEY, log_channel TEXT, antinuke INTEGER DEFAULT 0, antiraid INTEGER DEFAULT 0, antilink INTEGER DEFAULT 0, antispam INTEGER DEFAULT 0, antiabuse INTEGER DEFAULT 0
 );
 `);
+// Persistent invite attribution and active-member counts.
+db.exec(`CREATE TABLE IF NOT EXISTS invite_tracking (guild TEXT NOT NULL, member TEXT NOT NULL, inviter TEXT, invite_code TEXT, joined_at INTEGER NOT NULL, left_at INTEGER, active INTEGER NOT NULL DEFAULT 1, PRIMARY KEY(guild,member)); CREATE INDEX IF NOT EXISTS idx_invite_tracking_inviter ON invite_tracking(guild,inviter,active);`);
 // Global OWO-style economy: one wallet and inventory per Discord user across every server.
 db.exec(`
 CREATE TABLE IF NOT EXISTS global_users (
@@ -296,6 +298,14 @@ const commands = [
   .setDefaultMemberPermissions(PermissionFlagsBits.ManageRoles)
   .addRoleOption(o=>o.setName('role').setDescription('Role whose icon should change').setRequired(true))
   .addStringOption(o=>o.setName('emoji').setDescription('Unicode emoji or custom server emoji').setMaxLength(100).setRequired(true)),
+ new SlashCommandBuilder().setName('setinvitelog').setDescription('Set the channel for invite join/leave logs')
+  .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild)
+  .addChannelOption(o=>o.setName('channel').setDescription('Invite log channel').addChannelTypes(ChannelType.GuildText).setRequired(true)),
+ new SlashCommandBuilder().setName('invites').setDescription('Check a member’s invite statistics')
+  .addUserOption(o=>o.setName('user').setDescription('Member to check').setRequired(false)),
+ new SlashCommandBuilder().setName('inviter').setDescription('See who invited a member')
+  .addUserOption(o=>o.setName('user').setDescription('Member to check').setRequired(true)),
+ new SlashCommandBuilder().setName('invite-leaderboard').setDescription('Show the top server inviters'),
  new SlashCommandBuilder().setName('role-colour').setDescription('Change a role colour using a colour name or hex code')
   .setDefaultMemberPermissions(PermissionFlagsBits.ManageRoles)
   .addRoleOption(o=>o.setName('role').setDescription('Role whose colour should change').setRequired(true))
@@ -602,8 +612,36 @@ async function checkAttendanceDayRollover() {
  }
 }
 
+// Discord invite-use snapshots for automatic inviter attribution.
+const inviteSnapshots = new Map();
+async function refreshGuildInvites(guild) {
+ try {
+  const invites=await guild.invites.fetch();
+  inviteSnapshots.set(guild.id,new Map(invites.map(inv=>[inv.code,{uses:inv.uses||0,inviter:inv.inviter?.id||null}])));
+  return invites;
+ } catch(error) {
+  console.warn(`Invite fetch unavailable for ${guild.name}; grant Manage Server to the bot:`,error.message);
+  return null;
+ }
+}
+async function attributeInvite(member) {
+ const before=inviteSnapshots.get(member.guild.id);
+ const invites=await refreshGuildInvites(member.guild);
+ if(!invites||!before) return {inviter:null,code:null};
+ const used=[...invites.values()].filter(inv=>(inv.uses||0)>(before.get(inv.code)?.uses||0));
+ const match=used.length===1?used[0]:null;
+ return {inviter:match?.inviter?.id||null,code:match?.code||null};
+}
+async function sendInviteLog(guild,embed) {
+ const channelId=db.prepare("SELECT value FROM chilly_config WHERE guild=? AND key='invite_log_channel'").get(guild.id)?.value;
+ if(!channelId) return;
+ const channel=await guild.channels.fetch(channelId).catch(()=>null);
+ if(channel?.isTextBased()) await channel.send({embeds:[embed],allowedMentions:{parse:[]}}).catch(err=>console.error('Invite log send failed:',err.message));
+}
+
 client.once('ready', async()=>{
  console.log('NEXORA RP online as '+client.user.tag);
+ for(const guild of client.guilds.cache.values()) await refreshGuildInvites(guild);
  setInterval(()=>checkAttendanceDayRollover().catch(error=>console.error('Attendance rollover:',error.message)),60000);
  client.user.setPresence({
   activities:[
@@ -901,6 +939,7 @@ client.on('interactionCreate', async i=>{
     moderation:{title:`${CUSTOM_EMOJI.shield} Moderation`,body:`${CUSTOM_EMOJI.warning} \`/warn\` · ${CUSTOM_EMOJI.member_alert} \`/warnings\` · ${CUSTOM_EMOJI.brush} \`/clear\` · ${CUSTOM_EMOJI.lock_red} \`/timeout\` · ${CUSTOM_EMOJI.lock} \`/untimeout\` · ${CUSTOM_EMOJI.member} \`/kick\` · ${CUSTOM_EMOJI.shield_red} \`/ban\` · ${CUSTOM_EMOJI.shield_green} \`/unban\`. Each command requires its relevant Discord permission.`},
     tickets:{title:'Tickets',body:'`/ticket-setup` — Customize panel channel, title, description and support role. Use the Create Ticket button to open private tickets.'},
     utility:{title:'Utility',body:'`/avatar` · `/userinfo` · `/serverinfo` · `/calculator` · `/roleicon`'},
+    invites:{title:'Invite Tracker',body:'`/setinvitelog` — Choose the invite log channel. `/invites` — View invite totals. `/inviter` — Check who invited a member. `/invite-leaderboard` — View top inviters.'},
     welcomer:{title:'Welcomer',body:'`/welcome-setup` — Set the welcome channel and message. Placeholders: `{user}` and `{server}`.'}
    };
    const page=pages[i.values[0]]||pages.misc;
@@ -1208,6 +1247,7 @@ Logs: <#${log.id}>`,ephemeral:true});
     {label:'Automod',description:'Automatic moderation',value:'automod',emoji:categoryEmoji.settings},
     {label:'Credits',description:'NexCoins and economy',value:'credits',emoji:categoryEmoji.gem},
     {label:'GiveawayCog',description:'Giveaway tools',value:'giveawaycog',emoji:categoryEmoji.gift},
+    {label:'Invite Tracker',description:'Track member invites',value:'invites',emoji:categoryEmoji.member_add},
     {label:'jail',description:'Jail tools',value:'jail',emoji:categoryEmoji.lock},
     {label:'Logs',description:'Server logs',value:'logs',emoji:categoryEmoji.chart},
     {label:'Misc',description:'General and fun commands',value:'misc',emoji:categoryEmoji.chat},
@@ -1471,6 +1511,34 @@ Logs: <#${log.id}>`,ephemeral:true});
    }
    return i.editReply(`<:3682:1568843729287258123> Finished. Added ${role} to **${added}** ${type==='bot'?'bot':'human'} member(s).${failed?` Failed: **${failed}**.`:''}`);
   }
+  if(c==='setinvitelog') {
+   if(!g) return i.reply({content:'This command can only be used inside a server.',ephemeral:true});
+   if(!i.memberPermissions?.has(PermissionFlagsBits.ManageGuild) && !isGuildOwner && !isTrustedOwner) return i.reply({content:'You need Manage Server permission.',ephemeral:true});
+   const channel=i.options.getChannel('channel',true);
+   db.prepare("INSERT INTO chilly_config(guild,key,value) VALUES(?,'invite_log_channel',?) ON CONFLICT(guild,key) DO UPDATE SET value=excluded.value").run(g.id,channel.id);
+   return i.reply({content:`✅ Invite join/leave logs will be sent to ${channel}.`,ephemeral:true});
+  }
+  if(c==='invites') {
+   if(!g) return i.reply({content:'Use this command inside a server.',ephemeral:true});
+   const member=i.options.getUser('user')||u;
+   const row=db.prepare('SELECT COUNT(*) AS total, SUM(CASE WHEN active=1 THEN 1 ELSE 0 END) AS active FROM invite_tracking WHERE guild=? AND inviter=?').get(g.id,member.id);
+   const total=row.total||0, active=row.active||0;
+   return i.reply({embeds:[new EmbedBuilder().setColor(0x77DDE7).setTitle('📨 Invite Statistics').setDescription(`**Member:** ${member}\n**Total tracked joins:** ${total}\n**Currently in server:** ${active}\n**Left:** ${total-active}`).setThumbnail(member.displayAvatarURL())]});
+  }
+  if(c==='inviter') {
+   if(!g) return i.reply({content:'Use this command inside a server.',ephemeral:true});
+   const member=i.options.getUser('user',true);
+   const row=db.prepare('SELECT inviter,active FROM invite_tracking WHERE guild=? AND member=?').get(g.id,member.id);
+   if(!row) return i.reply({content:`No invite record is available for ${member}.`,ephemeral:true});
+   return i.reply({content:`**Member:** ${member}\n**Invited by:** ${row.inviter?`<@${row.inviter}>`:'Unknown / not attributable'}\n**Status:** ${row.active?'Currently in server':'Has left the server'}`});
+  }
+  if(c==='invite-leaderboard') {
+   if(!g) return i.reply({content:'Use this command inside a server.',ephemeral:true});
+   const rows=db.prepare("SELECT inviter,COUNT(*) AS total,SUM(CASE WHEN active=1 THEN 1 ELSE 0 END) AS active FROM invite_tracking WHERE guild=? AND inviter IS NOT NULL GROUP BY inviter ORDER BY total DESC LIMIT 10").all(g.id);
+   if(!rows.length) return i.reply({content:'No tracked invites yet.',ephemeral:true});
+   const lines=rows.map((r,index)=>`**${index+1}.** <@${r.inviter}> — **${r.total}** joins (${r.active||0} still here)`);
+   return i.reply({embeds:[new EmbedBuilder().setColor(0x77DDE7).setTitle('🏆 Invite Leaderboard').setDescription(lines.join('\n'))]});
+  }
   if(c==='roleicon') {
    if(!g) return i.reply({content:'This command can only be used inside a server.',ephemeral:true});
    if(!i.memberPermissions?.has(PermissionFlagsBits.ManageRoles) && !isGuildOwner && !isTrustedOwner && !i.memberPermissions?.has(PermissionFlagsBits.Administrator)) {
@@ -1629,6 +1697,14 @@ client.on('guildBanAdd', async ban => {
 });
 client.on('guildMemberRemove', async member => {
  try {
+  const tracked=db.prepare('SELECT inviter,invite_code FROM invite_tracking WHERE guild=? AND member=? AND active=1').get(member.guild.id,member.id);
+  if(tracked) {
+   db.prepare('UPDATE invite_tracking SET active=0,left_at=? WHERE guild=? AND member=?').run(Date.now(),member.guild.id,member.id);
+   const active=tracked.inviter?db.prepare('SELECT COUNT(*) AS n FROM invite_tracking WHERE guild=? AND inviter=? AND active=1').get(member.guild.id,tracked.inviter).n:0;
+   await sendInviteLog(member.guild,new EmbedBuilder().setColor(0xE67E22).setTitle('📤 Member Left').setDescription(`**Member:** ${member.user} (${member.user.tag})\n**Invited by:** ${tracked.inviter?`<@${tracked.inviter}>`:'Unknown / not attributable'}\n**Invite code:** ${tracked.invite_code||'Unavailable'}\n**Inviter active joins:** ${tracked.inviter?active:'—'}`).setTimestamp());
+  }
+ } catch(error) { console.error('Invite leave tracking failed:',error.message); }
+ try {
   const logs=await member.guild.fetchAuditLogs({type:20,limit:5});
   const entry=logs.entries.find(x=>x.target?.id===member.id && Date.now()-x.createdTimestamp<10000);
   if(entry) await logAction(member.guild,auditEmbed(`${NEXORA_EMOJI.kick} Member Kicked`,0xE67E22,[{name:'Member',value:`${member.user.tag} (${member.id})`},{name:'Moderator',value:entry.executor?`${entry.executor.tag} (${entry.executor.id})`:'Unknown'},{name:'Reason',value:entry.reason||'Not provided'}]));
@@ -1641,6 +1717,12 @@ client.on('guildMemberRemove', async member => {
 });
 client.on('guildMemberAdd', async member => {
  try {
+  const {inviter,code}=await attributeInvite(member);
+  db.prepare('INSERT INTO invite_tracking(guild,member,inviter,invite_code,joined_at,left_at,active) VALUES(?,?,?,?,?,NULL,1) ON CONFLICT(guild,member) DO UPDATE SET inviter=excluded.inviter,invite_code=excluded.invite_code,joined_at=excluded.joined_at,left_at=NULL,active=1').run(member.guild.id,member.id,inviter,code,Date.now());
+  const active=inviter?db.prepare('SELECT COUNT(*) AS n FROM invite_tracking WHERE guild=? AND inviter=? AND active=1').get(member.guild.id,inviter).n:0;
+  await sendInviteLog(member.guild,new EmbedBuilder().setColor(0x2ECC71).setTitle('📥 New Member Joined').setDescription(`**Member:** ${member} (${member.user.tag})\n**Invited by:** ${inviter?`<@${inviter}>`:'Unknown / not attributable'}\n**Invite code:** ${code||'Unavailable'}\n**Inviter active joins:** ${inviter?active:'—'}`).setThumbnail(member.user.displayAvatarURL()).setTimestamp());
+ } catch(error) { console.error('Invite join tracking failed:',error.message); }
+ try {
   const roleId=db.prepare('SELECT value FROM chilly_config WHERE guild=? AND key=?').get(member.guild.id,'autorole')?.value;
   if(roleId) { const role=await member.guild.roles.fetch(roleId).catch(()=>null); const botMember=member.guild.members.me; if(role && !role.managed && role.position<botMember.roles.highest.position && botMember.permissions.has(PermissionFlagsBits.ManageRoles)) await member.roles.add(role,'Configured NEXORA auto-role'); }
  } catch(error) { console.error('Auto-role failed:',error.message); }
@@ -1652,6 +1734,12 @@ client.on('guildMemberAdd', async member => {
   await logAction(member.guild,auditEmbed('🚨 Anti-raid Alert',0xE74C3C,[{name:'Detection',value:`${list.length} members joined within 30 seconds.`},{name:'Latest join',value:`${member.user.tag} (${member.id})`},{name:'Action',value:'Alert only. Consider enabling verification or temporarily pausing invites.'}]));
  }
 });
+client.on('inviteCreate', invite => {
+ const cache=inviteSnapshots.get(invite.guild.id)||new Map();
+ cache.set(invite.code,{uses:invite.uses||0,inviter:invite.inviter?.id||null});
+ inviteSnapshots.set(invite.guild.id,cache);
+});
+client.on('inviteDelete', invite => { const cache=inviteSnapshots.get(invite.guild.id); if(cache) cache.delete(invite.code); });
 client.on('guildMemberUpdate', async (oldMember,newMember) => {
  const was=oldMember.communicationDisabledUntilTimestamp, now=newMember.communicationDisabledUntilTimestamp;
  if(was!==now) {
