@@ -1854,26 +1854,58 @@ client.on('messageCreate', async message => {
     await message.reply('❌ I need the **Manage Channels** permission to remove the layout.');
     return;
    }
-   await message.reply('⏳ Removing the setup-created categories and channels...');
-   const ids=db.prepare('SELECT channel FROM layout_managed_channels WHERE guild=?').all(message.guild.id).map(row=>row.channel);
-   let deleted=0, skipped=0;
-   // Delete channels first, then categories; Discord will reject category deletion while it contains children.
-   for(const id of ids) {
-    const channel=await message.guild.channels.fetch(id).catch(()=>null);
-    if(!channel) { db.prepare('DELETE FROM layout_managed_channels WHERE guild=? AND channel=?').run(message.guild.id,id); continue; }
-    if(channel.type===ChannelType.GuildCategory) continue;
-    try { await channel.delete(`NexoraRP layout removal confirmed by ${message.author.id}`); deleted++; }
-    catch(error) { skipped++; console.error('Layout channel deletion failed:',id,error.message); }
-    db.prepare('DELETE FROM layout_managed_channels WHERE guild=? AND channel=?').run(message.guild.id,id);
+   await message.reply('⏳ Finding and removing the NexoraRP layout, including channels that existed before the tracking system...');
+
+   // Fetch the complete channel list. The old version only deleted IDs stored by
+   // !setup, so channels that already existed were never included in the database.
+   const allChannels=await message.guild.channels.fetch();
+   const trackedIds=db.prepare('SELECT channel FROM layout_managed_channels WHERE guild=?').all(message.guild.id).map(row=>row.channel);
+   const trackedSet=new Set(trackedIds);
+   const configuredCategoryNames=new Set(SERVER_LAYOUT.map(group=>group.name));
+   const categoryIds=new Set();
+
+   // Include every exact-name category from the configured layout, even if it
+   // was created manually or by an older version of !setup.
+   for(const channel of allChannels.values()) {
+    if(channel.type===ChannelType.GuildCategory && configuredCategoryNames.has(channel.name)) categoryIds.add(channel.id);
    }
-   for(const id of ids) {
-    const category=await message.guild.channels.fetch(id).catch(()=>null);
-    if(!category || category.type!==ChannelType.GuildCategory) continue;
-    try { await category.delete(`NexoraRP layout removal confirmed by ${message.author.id}`); deleted++; }
-    catch(error) { skipped++; console.error('Layout category deletion failed:',id,error.message); }
-    db.prepare('DELETE FROM layout_managed_channels WHERE guild=? AND channel=?').run(message.guild.id,id);
+   // Also include previously tracked categories, including ones renamed later.
+   for(const id of trackedSet) {
+    const channel=allChannels.get(id);
+    if(channel?.type===ChannelType.GuildCategory) categoryIds.add(id);
    }
-   await message.channel.send(`✅ Layout removal finished. Deleted: **${deleted}**. Skipped/failed: **${skipped}**.`);
+
+   // Remove all children under those layout categories, plus any individually
+   // tracked channels. Unrelated categories/channels elsewhere are untouched.
+   const targets=new Set(trackedSet);
+   for(const channel of allChannels.values()) {
+    if(channel.parentId && categoryIds.has(channel.parentId)) targets.add(channel.id);
+   }
+   for(const id of categoryIds) targets.add(id);
+
+   const ordered=[...targets].sort((a,b)=>{
+    const ca=allChannels.get(a), cb=allChannels.get(b);
+    return (ca?.type===ChannelType.GuildCategory?1:0)-(cb?.type===ChannelType.GuildCategory?1:0);
+   });
+   let deleted=0, missing=0, failed=0;
+   for(const id of ordered) {
+    let channel=allChannels.get(id);
+    if(!channel) channel=await message.guild.channels.fetch(id).catch(()=>null);
+    if(!channel) {
+     missing++;
+     db.prepare('DELETE FROM layout_managed_channels WHERE guild=? AND channel=?').run(message.guild.id,id);
+     continue;
+    }
+    try {
+     await channel.delete(`NexoraRP layout removal confirmed by ${message.author.id}`);
+     deleted++;
+     db.prepare('DELETE FROM layout_managed_channels WHERE guild=? AND channel=?').run(message.guild.id,id);
+    } catch(error) {
+     failed++;
+     console.error('NexoraRP layout deletion failed:',channel.name,id,error.message);
+    }
+   }
+   await message.channel.send(`✅ **NexoraRP layout removal finished.**\n• Deleted: **${deleted}**\n• Already missing: **${missing}**\n• Failed: **${failed}**\n\nOnly channels inside the configured NexoraRP categories and channels previously tracked by \`!setup\` were targeted. Check the bot's **Manage Channels** permission and role position if any deletions failed.`);
    return;
   }
  }
