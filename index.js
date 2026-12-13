@@ -11,6 +11,14 @@ const CLIENT_ID = process.env.CLIENT_ID;
 // Trusted bot owner configured by the user.
 const TRUSTED_OWNER_ID = '1312960418288898062';
 const adminRoleAllowed = member => !!member?.roles?.cache?.some(role => role.name.toLowerCase() === 'administration');
+// Moderator access is based on the server's role hierarchy: the Moderator role
+// and any role positioned above it are trusted for staff-only commands.
+function hasModeratorOrAbove(member, guild) {
+  if (!member || !guild) return false;
+  const moderatorRole = guild.roles.cache.find(role => role.name.trim().toLowerCase() === 'moderator');
+  if (!moderatorRole) return false;
+  return member.roles.cache.some(role => role.id === moderatorRole.id || role.position > moderatorRole.position);
+}
 const canConfigureSafety = (interaction, guild) => interaction.user.id === TRUSTED_OWNER_ID || interaction.user.id === guild?.ownerId || !!interaction.memberPermissions?.has(PermissionFlagsBits.ManageGuild) || !!interaction.memberPermissions?.has(PermissionFlagsBits.Administrator) || adminRoleAllowed(interaction.member);
 
 if (!TOKEN || !CLIENT_ID) {
@@ -939,9 +947,14 @@ client.on('interactionCreate', async i=>{
     moderation:{title:`${CUSTOM_EMOJI.shield} Moderation`,body:`${CUSTOM_EMOJI.warning} \`/warn\` · ${CUSTOM_EMOJI.member_alert} \`/warnings\` · ${CUSTOM_EMOJI.brush} \`/clear\` · ${CUSTOM_EMOJI.lock_red} \`/timeout\` · ${CUSTOM_EMOJI.lock} \`/untimeout\` · ${CUSTOM_EMOJI.member} \`/kick\` · ${CUSTOM_EMOJI.shield_red} \`/ban\` · ${CUSTOM_EMOJI.shield_green} \`/unban\`. Each command requires its relevant Discord permission.`},
     tickets:{title:'Tickets',body:'`/ticket-setup` — Customize panel channel, title, description and support role. Use the Create Ticket button to open private tickets.'},
     utility:{title:'Utility',body:'`/avatar` · `/userinfo` · `/serverinfo` · `/calculator` · `/roleicon`'},
-    invites:{title:'Invite Tracker',body:'`/setinvitelog` — Choose the invite log channel. `/invites` — View invite totals. `/inviter` — Check who invited a member. `/invite-leaderboard` — View top inviters.'},
+    invites:{title:'Invite Tracker',body:'`/invites` — View your or another member’s invite totals. `/inviter` — Check who invited a member. `/invite-leaderboard` — View the top inviters.'},
     welcomer:{title:'Welcomer',body:'`/welcome-setup` — Set the welcome channel and message. Placeholders: `{user}` and `{server}`.'}
    };
+   const staffHelpPages = new Set(['antinuke','jail','logs','moderation','tickets','welcomer']);
+   const canSeeStaffHelp = i.user.id === TRUSTED_OWNER_ID || i.guild?.ownerId === i.user.id || hasModeratorOrAbove(i.member, i.guild);
+   if (staffHelpPages.has(i.values[0]) && !canSeeStaffHelp) {
+    return i.reply({content:'⛔ Staff command help is visible only to the Moderator role and higher.',ephemeral:true});
+   }
    const page=pages[i.values[0]]||pages.misc;
    return i.update({embeds:[new EmbedBuilder().setColor(0x77DDE7).setAuthor({name:'NEXORA • Help Center',iconURL:client.user.displayAvatarURL()}).setTitle(page.title).setDescription(page.body).setFooter({text:'NEXORA Bot • Select another category below'})]});
   }
@@ -1051,6 +1064,19 @@ Message: ${message}`:''}`,ephemeral:true});
   if(!g&&!['ping','help'].includes(c)) return i.reply({content:'Use this command in a server.',ephemeral:true});
   const isTrustedOwner = u.id === TRUSTED_OWNER_ID;
   const isGuildOwner = g && u.id === g.ownerId;
+  const isModeratorStaff = isTrustedOwner || isGuildOwner || hasModeratorOrAbove(i.member, g);
+  const staffOnlyCommands = new Set([
+   'ticket-setup','welcome-setup','jail-setup','jail','unjail',
+   'announce','say','whitelist','server-copy','attendance',
+   'warn','warnings','clear','timeout','untimeout','kick','ban','unban',
+   'security','anti-abuse','translation','setlogs','setinvitelog',
+   'levelup-setup','levelrole','steal','reaction-role','autoreact',
+   'auto-role','role-all','roleicon','role-colour',
+   'gstart','gend','greroll'
+  ]);
+  if (staffOnlyCommands.has(c) && !isModeratorStaff) {
+   return i.reply({content:'⛔ This is a staff-only command. You need the **Moderator** role or a role positioned above it.',ephemeral:true});
+  }
   if(c==='steal') {
    if(!g) return i.reply({content:'Use /steal inside a server.',ephemeral:true});
    if(!i.memberPermissions?.has(PermissionFlagsBits.ManageEmojisAndStickers) && !isTrustedOwner && u.id!==g.ownerId) return i.reply({content:'<:3671:1568843665626103838> You need Manage Expressions permission to use /steal.',ephemeral:true});
@@ -1242,23 +1268,23 @@ Logs: <#${log.id}>`,ephemeral:true});
   if(c==='ping') return i.reply('🏓 Pong! '+client.ws.ping+'ms');
   if(c==='help') {
    const categoryEmoji = { bot:{id:'1568843040259579965',name:'3648'}, shield:{id:'1568843654410534984',name:'3667'}, settings:{id:'1568843018897723402',name:'3639'}, gem:{id:'1568843721955614870',name:'3680'}, gift:{id:'1568843035549372426',name:'3646'}, member:{id:'1568843757380698232',name:'3689'}, chart:{id:'1568843691588849784',name:'3655'}, chat:{id:'1568843675339984946',name:'3674'}, wrench:{id:'1568843003064488007',name:'3633'}, server:{id:'1568843023465324564',name:'3641'}, crown:{id:'1568843746748010497',name:'3686'}, lock:{id:'1568843679073042544',name:'3675'}, member_add:{id:'1568843663151341770',name:'3670'} };
-   const menu=new StringSelectMenuBuilder().setCustomId('chilly_help_category').setPlaceholder('Select category').addOptions(
-    {label:'AntiNuke',description:'Security and whitelist tools',value:'antinuke',emoji:categoryEmoji.shield},
-    {label:'Automod',description:'Automatic moderation',value:'automod',emoji:categoryEmoji.settings},
+   const helpOptions = [
     {label:'Credits',description:'NexCoins and economy',value:'credits',emoji:categoryEmoji.gem},
-    {label:'GiveawayCog',description:'Giveaway tools',value:'giveawaycog',emoji:categoryEmoji.gift},
+    {label:'Giveaways',description:'Join and view giveaways',value:'giveawaycog',emoji:categoryEmoji.gift},
     {label:'Invite Tracker',description:'Track member invites',value:'invites',emoji:categoryEmoji.member_add},
-    {label:'jail',description:'Jail tools',value:'jail',emoji:categoryEmoji.lock},
-    {label:'Logs',description:'Server logs',value:'logs',emoji:categoryEmoji.chart},
     {label:'Misc',description:'General and fun commands',value:'misc',emoji:categoryEmoji.chat},
-    {label:'Moderation',description:'Moderation commands',value:'moderation',emoji:categoryEmoji.shield},
-    {label:'ReqRoleCog',description:'Role requests',value:'reqrolecog',emoji:categoryEmoji.member_add},
-    {label:'Reset',description:'Reset tools',value:'reset',emoji:categoryEmoji.settings},
-    {label:'Responders',description:'Automatic responders',value:'responders',emoji:categoryEmoji.chat},
-    {label:'tickets',description:'Ticket tools',value:'tickets',emoji:categoryEmoji.gift},
-    {label:'utility',description:'Utility commands',value:'utility',emoji:categoryEmoji.wrench},
-    {label:'Welcomer',description:'Welcome tools',value:'welcomer',emoji:categoryEmoji.member}
+    {label:'Utility',description:'Useful member tools',value:'utility',emoji:categoryEmoji.wrench}
+   ];
+   const canSeeStaffHelp = isTrustedOwner || g?.ownerId === u.id || hasModeratorOrAbove(i.member, g);
+   if (canSeeStaffHelp) helpOptions.push(
+    {label:'AntiNuke',description:'Security and whitelist tools',value:'antinuke',emoji:categoryEmoji.shield},
+    {label:'Jail',description:'Jail management tools',value:'jail',emoji:categoryEmoji.lock},
+    {label:'Logs',description:'Server log configuration',value:'logs',emoji:categoryEmoji.chart},
+    {label:'Moderation',description:'Moderator-only commands',value:'moderation',emoji:categoryEmoji.shield},
+    {label:'Tickets',description:'Ticket configuration',value:'tickets',emoji:categoryEmoji.gift},
+    {label:'Welcomer',description:'Welcome message configuration',value:'welcomer',emoji:categoryEmoji.member}
    );
+   const menu=new StringSelectMenuBuilder().setCustomId('chilly_help_category').setPlaceholder('Select category').addOptions(...helpOptions);
    return i.reply({embeds:[new EmbedBuilder().setColor(0x77DDE7).setAuthor({name:'NEXORA • Help Center',iconURL:client.user.displayAvatarURL()}).setTitle(`${CUSTOM_EMOJI.bot} NEXORA Help`).setDescription(`${CUSTOM_EMOJI.dot} Browse all available NEXORA commands by category.\n\n${CUSTOM_EMOJI.settings} **Categories**\n${CUSTOM_EMOJI.chat} Select a category below to view its commands.`).setFooter({text:'NEXORA Bot • Powered by Spidyyy'})],components:[new ActionRowBuilder().addComponents(menu)]});
   }
   if(c==='balance') {
@@ -1791,6 +1817,25 @@ const pendingLayoutRemoval = new Map();
 
 client.on('messageCreate', async message => {
  if(message.author.bot) return;
+
+ // Prevent regular members from mentioning the Discord Manager.
+ // Delete the member's message, then post the warning in the same channel.
+ if(
+  message.guild &&
+  message.author.id !== TRUSTED_OWNER_ID &&
+  message.mentions.users.has(TRUSTED_OWNER_ID)
+ ) {
+  try {
+   await message.delete();
+   await message.channel.send({
+    content: '⚠️ **Don\'t Mention Discord Manager!**',
+    allowedMentions: { parse: [] }
+   });
+  } catch(error) {
+   console.error('Discord Manager mention protection failed:', error);
+  }
+  return;
+ }
 
  if(message.guild && message.author.id===SERVER_LAYOUT_OWNER_ID) {
   const command=message.content.trim().toLowerCase();
