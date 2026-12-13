@@ -1818,24 +1818,6 @@ const pendingLayoutRemoval = new Map();
 client.on('messageCreate', async message => {
  if(message.author.bot) return;
 
- // Prevent regular members from mentioning the Discord Manager.
- // Delete the member's message, then post the warning in the same channel.
- if(
-  message.guild &&
-  message.author.id !== TRUSTED_OWNER_ID &&
-  message.mentions.users.has(TRUSTED_OWNER_ID)
- ) {
-  try {
-   await message.delete();
-   await message.channel.send({
-    content: '⚠️ **Don\'t Mention Discord Manager!**',
-    allowedMentions: { parse: [] }
-   });
-  } catch(error) {
-   console.error('Discord Manager mention protection failed:', error);
-  }
-  return;
- }
 
  if(message.guild && message.author.id===SERVER_LAYOUT_OWNER_ID) {
   const command=message.content.trim().toLowerCase();
