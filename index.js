@@ -342,6 +342,10 @@ const commands = [
    .addChannelOption(o=>o.setName('logs_channel').setDescription('Channel where translations will be logged').addChannelTypes(ChannelType.GuildText).setRequired(true))
    .addStringOption(o=>o.setName('target_language').setDescription('Target language code (default: en)').setMaxLength(10).setRequired(false)))
   .addSubcommand(sub=>sub.setName('disable').setDescription('Disable automatic translation logs')),
+ new SlashCommandBuilder().setName('staff-stats').setDescription('View staff activity and tracked online time')
+  .addUserOption(o=>o.setName('member').setDescription('Staff member to check (defaults to you)').setRequired(false))
+  .addStringOption(o=>o.setName('period').setDescription('Activity reporting period').setRequired(false).addChoices(
+   {name:'Last 7 days',value:'7'},{name:'Last 30 days',value:'30'},{name:'All time',value:'all'})),
  new SlashCommandBuilder().setName('attendance').setDescription('Staff attendance management')
   .addSubcommand(sub=>sub.setName('setup').setDescription('Configure one attendance panel and daily logs for all staff')
    .addRoleOption(o=>o.setName('staff_role').setDescription('Role containing all staff members').setRequired(true))
