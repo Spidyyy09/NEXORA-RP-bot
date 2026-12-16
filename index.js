@@ -25,7 +25,7 @@ if (!TOKEN || !CLIENT_ID) {
   console.error('Missing DISCORD_TOKEN or CLIENT_ID.');
   process.exit(1);
 }
-const client = new Client({ intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMembers, GatewayIntentBits.GuildInvites, GatewayIntentBits.GuildMessages, GatewayIntentBits.GuildMessageReactions, GatewayIntentBits.MessageContent], partials: [Partials.Message, Partials.Channel, Partials.Reaction], allowedMentions: { parse: ['users', 'roles'], repliedUser: false } });
+const client = new Client({ intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMembers, GatewayIntentBits.GuildInvites, GatewayIntentBits.GuildMessages, GatewayIntentBits.GuildPresences, GatewayIntentBits.GuildMessageReactions, GatewayIntentBits.MessageContent], partials: [Partials.Message, Partials.Channel, Partials.Reaction], allowedMentions: { parse: ['users', 'roles'], repliedUser: false } });
 const db = new Database('nexora-rp.sqlite');
 db.exec(`CREATE TABLE IF NOT EXISTS chilly_config (guild TEXT NOT NULL, key TEXT NOT NULL, value TEXT, PRIMARY KEY(guild,key))`);
 db.exec(`CREATE TABLE IF NOT EXISTS ticket_buttons (guild TEXT NOT NULL, ticket_key TEXT NOT NULL, label TEXT NOT NULL, emoji TEXT, staff_role TEXT NOT NULL, log_channel TEXT NOT NULL, PRIMARY KEY(guild,ticket_key))`);
@@ -34,6 +34,10 @@ db.exec(`INSERT OR IGNORE INTO ticket_buttons(guild,ticket_key,label,emoji,staff
 db.exec(`CREATE TABLE IF NOT EXISTS leveling_xp (guild TEXT NOT NULL, user TEXT NOT NULL, xp INTEGER NOT NULL DEFAULT 0, last_message INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(guild,user))`);
 db.exec(`CREATE TABLE IF NOT EXISTS leveling_rewards (guild TEXT NOT NULL, level INTEGER NOT NULL, role TEXT NOT NULL, PRIMARY KEY(guild,level))`);
 db.exec(`CREATE TABLE IF NOT EXISTS staff_attendance (guild TEXT NOT NULL, country TEXT NOT NULL, user TEXT NOT NULL, day TEXT NOT NULL, first_checkin INTEGER NOT NULL, PRIMARY KEY(guild,country,user,day))`);
+db.exec(`CREATE TABLE IF NOT EXISTS staff_activity_events (id INTEGER PRIMARY KEY AUTOINCREMENT, guild TEXT NOT NULL, user TEXT NOT NULL, action TEXT NOT NULL, created INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_staff_activity_period ON staff_activity_events(guild,user,created);
+CREATE TABLE IF NOT EXISTS staff_online_totals (guild TEXT NOT NULL, user TEXT NOT NULL, status TEXT NOT NULL, seconds INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(guild,user,status));
+CREATE TABLE IF NOT EXISTS staff_online_sessions (guild TEXT NOT NULL, user TEXT NOT NULL, status TEXT NOT NULL, started INTEGER NOT NULL, PRIMARY KEY(guild,user));`);
 db.exec(`CREATE TABLE IF NOT EXISTS antiabuse_words (guild TEXT NOT NULL, word TEXT NOT NULL, PRIMARY KEY(guild,word))`);
 db.exec(`CREATE TABLE IF NOT EXISTS antiabuse_offences (guild TEXT NOT NULL, user TEXT NOT NULL, count INTEGER NOT NULL DEFAULT 0, last_offence INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(guild,user))`);
 db.exec(`CREATE TABLE IF NOT EXISTS whitelist (guild TEXT NOT NULL, kind TEXT NOT NULL, target TEXT NOT NULL, added_by TEXT, created INTEGER, PRIMARY KEY (guild, kind, target))`);
@@ -647,6 +651,26 @@ async function sendInviteLog(guild,embed) {
  if(channel?.isTextBased()) await channel.send({embeds:[embed],allowedMentions:{parse:[]}}).catch(err=>console.error('Invite log send failed:',err.message));
 }
 
+function recordStaffActivity(guildId,userId,action) {
+ db.prepare('INSERT INTO staff_activity_events(guild,user,action,created) VALUES(?,?,?,?)').run(guildId,userId,action,Date.now());
+}
+function staffStatus(status) {
+ return ['online','idle','dnd'].includes(status) ? status : 'offline';
+}
+function updateStaffPresence(guildId,userId,nextStatus,now=Date.now()) {
+ const current=db.prepare('SELECT status,started FROM staff_online_sessions WHERE guild=? AND user=?').get(guildId,userId);
+ if(current) {
+  const seconds=Math.max(0,Math.floor((now-current.started)/1000));
+  db.prepare('INSERT INTO staff_online_totals(guild,user,status,seconds) VALUES(?,?,?,?) ON CONFLICT(guild,user,status) DO UPDATE SET seconds=seconds+excluded.seconds')
+   .run(guildId,userId,current.status,seconds);
+  db.prepare('DELETE FROM staff_online_sessions WHERE guild=? AND user=?').run(guildId,userId);
+ }
+ if(nextStatus!=='offline') db.prepare('INSERT OR REPLACE INTO staff_online_sessions(guild,user,status,started) VALUES(?,?,?,?)').run(guildId,userId,nextStatus,now);
+}
+function formatDuration(seconds) {
+ const h=Math.floor(seconds/3600), m=Math.floor((seconds%3600)/60);
+ return `${h}h ${m}m`;
+}
 client.once('ready', async()=>{
  console.log('NEXORA RP online as '+client.user.tag);
  for(const guild of client.guilds.cache.values()) await refreshGuildInvites(guild);
@@ -886,6 +910,7 @@ client.on('interactionCreate', async i=>{
    await i.channel.permissionOverwrites.edit(i.user.id,{ViewChannel:true,SendMessages:true,ReadMessageHistory:true});
    await i.channel.permissionOverwrites.edit(roleId,{ViewChannel:true,ReadMessageHistory:true,SendMessages:false});
    await i.channel.setTopic(`chilly-ticket:${openerId}:${ticketKey}:${roleId}:${i.user.id}`);
+   if(hasModeratorOrAbove(i.member,i.guild)) recordStaffActivity(i.guildId,i.user.id,'ticket_claim');
    const row=new ActionRowBuilder().addComponents(new ButtonBuilder().setCustomId('chilly_ticket_claim').setLabel('Claimed').setEmoji('<:3682:1568843729287258123>').setStyle(ButtonStyle.Success).setDisabled(true),new ButtonBuilder().setCustomId('chilly_ticket_close').setLabel('Close Ticket').setEmoji('<:3675:1568843679073042544>').setStyle(ButtonStyle.Danger));
    await i.update({components:[row]});
    await i.channel.send(`<:3682:1568843729287258123> This ticket has been claimed by ${i.user}. Only this staff member can message and close the ticket.`);
@@ -1066,7 +1091,7 @@ Message: ${message}`:''}`,ephemeral:true});
   const isGuildOwner = g && u.id === g.ownerId;
   const isModeratorStaff = isTrustedOwner || isGuildOwner || hasModeratorOrAbove(i.member, g);
   const staffOnlyCommands = new Set([
-   'ticket-setup','welcome-setup','jail-setup','jail','unjail',
+   'ticket-setup','welcome-setup','jail-setup','jail','unjail','staff-stats',
    'announce','say','whitelist','server-copy','attendance',
    'warn','warnings','clear','timeout','untimeout','kick','ban','unban',
    'security','anti-abuse','translation','setlogs','setinvitelog',
@@ -1128,6 +1153,25 @@ Message: ${message}`:''}`,ephemeral:true});
    }
   }
 
+
+  if(c==='staff-stats') {
+   if(!isModeratorStaff) return i.reply({content:'⛔ Staff activity reports are restricted to the Moderator role and above.',ephemeral:true});
+   const target=i.options.getUser('member')||u, period=i.options.getString('period')||'7';
+   const member=await g.members.fetch(target.id).catch(()=>null);
+   if(!member || !hasModeratorOrAbove(member,g)) return i.reply({content:'That member does not have the Moderator role or a role above it.',ephemeral:true});
+   const since=period==='all'?0:Date.now()-Number(period)*86400000;
+   const events=db.prepare('SELECT action,COUNT(*) AS total FROM staff_activity_events WHERE guild=? AND user=? AND created>=? GROUP BY action').all(g.id,target.id,since);
+   const counts=Object.fromEntries(events.map(x=>[x.action,x.total]));
+   const onlineRows=db.prepare('SELECT status,seconds FROM staff_online_totals WHERE guild=? AND user=?').all(g.id,target.id);
+   const live=db.prepare('SELECT status,started FROM staff_online_sessions WHERE guild=? AND user=?').get(g.id,target.id);
+   const online=Object.fromEntries(onlineRows.map(x=>[x.status,x.seconds]));
+   if(live) online[live.status]=(online[live.status]||0)+Math.max(0,Math.floor((Date.now()-live.started)/1000));
+   const sinceLabel=period==='all'?'all time':`last ${period} days`;
+   const embed=new EmbedBuilder().setColor(0x77DDE7).setTitle(`📊 Staff Activity • ${target.username}`)
+    .setDescription(`**Period:** ${sinceLabel}\n**Messages:** ${(counts.message||0).toLocaleString()}\n**Tickets claimed:** ${(counts.ticket_claim||0).toLocaleString()}\n**Warnings:** ${(counts.warn||0).toLocaleString()}\n**Timeouts / Untimeouts:** ${((counts.timeout||0)+(counts.untimeout||0)).toLocaleString()}\n**Kicks:** ${(counts.kick||0).toLocaleString()}\n**Bans / Unbans:** ${((counts.ban||0)+(counts.unban||0)).toLocaleString()}\n\n**Tracked presence time (since feature enabled)**\n🟢 Online: **${formatDuration(online.online||0)}**\n🌙 Idle: **${formatDuration(online.idle||0)}**\n⛔ DND: **${formatDuration(online.dnd||0)}**`)
+    .setThumbnail(target.displayAvatarURL()).setFooter({text:'Presence tracking begins when this feature is installed; offline time is not counted.'}).setTimestamp();
+   return i.reply({embeds:[embed],ephemeral:true});
+  }
 
   const moderationPermissions = {
    warn: PermissionFlagsBits.ModerateMembers,
@@ -1815,9 +1859,20 @@ db.exec(`CREATE TABLE IF NOT EXISTS layout_managed_channels (
 )`);
 const pendingLayoutRemoval = new Map();
 
+client.on('presenceUpdate', (oldPresence,newPresence) => {
+ const member=newPresence?.member || oldPresence?.member;
+ if(!member?.guild || member.user.bot) return;
+ const roleId=db.prepare("SELECT value FROM chilly_config WHERE guild=? AND key='attendance_staff_role'").get(member.guild.id)?.value;
+ if(!roleId || !member.roles.cache.has(roleId)) return;
+ updateStaffPresence(member.guild.id,member.id,staffStatus(newPresence?.status));
+});
+
 client.on('messageCreate', async message => {
  if(message.author.bot) return;
-
+ if(message.guild) {
+  const member=message.member;
+  if(member && hasModeratorOrAbove(member,message.guild)) recordStaffActivity(message.guild.id,message.author.id,'message');
+ }
 
  if(message.guild && message.author.id===SERVER_LAYOUT_OWNER_ID) {
   const command=message.content.trim().toLowerCase();
